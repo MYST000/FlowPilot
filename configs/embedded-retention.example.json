@@ -1,0 +1,13 @@
+{
+  "kv_control": {
+    "enabled": true,
+    "retention_preferences": true,
+    "offload_reclaim": "lazy"
+  },
+  "flowpilot": {
+    "enabled": true,
+    "admission": {"enabled": true, "policy": "fifo"},
+    "retention": {"enabled": true, "headroom_keep": true},
+    "workflow": {"require_ingress_auth": true}
+  }
+}

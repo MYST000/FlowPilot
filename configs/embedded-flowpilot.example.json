@@ -1,0 +1,17 @@
+{
+  "flowpilot": {
+    "enabled": true,
+    "admission": {
+      "enabled": true,
+      "policy": "wait_cost",
+      "wait_feedback": {"window_seconds": 30}
+    },
+    "retention": {"enabled": false},
+    "workflow": {
+      "require_ingress_auth": true,
+      "trace_path": "data/flowpilot/trace.jsonl",
+      "reuse_cache_path": "data/flowpilot/reuse.sqlite",
+      "dcs_wal_path": "data/flowpilot/dcs.sqlite"
+    }
+  }
+}
