@@ -11,13 +11,130 @@ import pytest
 from pydantic import ValidationError
 from reuse_support import execution, observation, registry, request, service
 
-from flowpilot.protocol import LeaderResultPublish, SemanticReusePolicyUpdate
+from flowpilot.protocol import (
+    BindingFailureReport,
+    LeaderProgressReport,
+    LeaderResultPublish,
+    SemanticReusePolicyUpdate,
+    ToolTelemetryEvent,
+)
 from flowpilot.reuse import WebReuseController
 from flowpilot.reuse.adapters.tavily import TavilyExtractAdapter, TavilySearchAdapter
 from flowpilot.reuse.command_line import normalize_curl_url_command, normalize_url
 from flowpilot.reuse.contracts import ReuseConflict, canonical_json
 from flowpilot.reuse.semantic import TestHashingEmbedder
 from flowpilot.reuse.store import ReuseCache
+
+
+@pytest.mark.asyncio
+async def test_active_leader_renews_until_finish_then_has_one_publish_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = datetime.now(UTC)
+
+    class ServerClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    monkeypatch.setattr("flowpilot.reuse.controller.datetime", ServerClock)
+    svc = service(tmp_path / "reuse.sqlite")
+    req = await request(svc, "leader", action="action-leader")
+    decision = await svc.resolve(req)
+    assert decision.leader_lease_seconds == 30
+    assert (await svc.resolve(req)).leader_lease_seconds == 30
+    binding = svc.controller._bindings[decision.binding_id]
+    first_deadline = binding.lease_deadline
+    # Even a client with a clock far in the future cannot extend a reservation.
+    hint = LeaderProgressReport(
+        binding_id=binding.binding_id,
+        identity=req.identity,
+        sequence=1,
+        observed_at=now + timedelta(days=1),
+    )
+    now += timedelta(seconds=4)
+    assert not await svc.progress(hint)
+    assert binding.lease_deadline == first_deadline
+    report = await execution(svc, req, decision, finish=False)
+    assert binding.lease_deadline == now + timedelta(seconds=30)
+    beat = hint.model_copy(update={"sequence": 2})
+    now = first_deadline + timedelta(seconds=1)
+    assert not await svc.progress(beat)
+    renewed = binding.lease_deadline
+    assert renewed == now + timedelta(seconds=30)
+    now += timedelta(seconds=2)
+    assert await svc.progress(beat)
+    assert binding.lease_deadline == renewed
+    with pytest.raises(ReuseConflict, match="regressed"):
+        await svc.progress(hint)
+
+    now = renewed - timedelta(seconds=1)
+    finish = ToolTelemetryEvent.model_validate(
+        {
+            **binding.execution.model_dump(),
+            "event_id": report.finish_event_id,
+            "sequence": 2,
+            "event_kind": "finish",
+            "result_digest": report.result_digest,
+            "result_size_bytes": report.result_size_bytes,
+            "measured_latency_ms": 55000,
+            "observed_at": now,
+        }
+    )
+    await svc.record_execution(finish)
+    publish_deadline = now + timedelta(seconds=30)
+    now += timedelta(seconds=8)
+    await svc.progress(beat.model_copy(update={"sequence": 3}))
+    _, duplicate = await svc.record_execution(finish)
+    assert duplicate and binding.lease_deadline == publish_deadline
+    ack = await svc.publish(report)
+    assert (await svc.publish(report)).publication == ack.publication
+    assert (await svc.resolve(await request(svc, "next"))).result == report.result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal", ["expired", "fail", "cancel"])
+async def test_closed_leader_cannot_renew_or_publish(
+    tmp_path: Path, terminal: str
+) -> None:
+    svc = service(tmp_path / "reuse.sqlite")
+    req = await request(svc, "leader", action="action-leader")
+    decision = await svc.resolve(req)
+    report = await execution(svc, req, decision, finish=False)
+    binding = svc.controller._bindings[decision.binding_id]
+    if terminal == "expired":
+        binding.lease_deadline = datetime.now(UTC) - timedelta(seconds=1)
+    else:
+        error_class = "TimeoutError" if terminal == "fail" else "CancelledError"
+        event = binding.execution.model_dump(mode="json")
+        event.update(
+            event_id="terminal-leader",
+            event_kind=terminal,
+            sequence=2,
+            error_class=error_class,
+        )
+        await svc.record_execution(ToolTelemetryEvent.model_validate(event))
+        await svc.fail(
+            BindingFailureReport(
+                binding_id=binding.binding_id,
+                identity=req.identity,
+                error_class=error_class,
+            )
+        )
+    with pytest.raises(ReuseConflict):
+        await svc.progress(
+            LeaderProgressReport(
+                binding_id=binding.binding_id,
+                identity=req.identity,
+                sequence=1,
+                observed_at=datetime.now(UTC),
+            )
+        )
+    with pytest.raises(ReuseConflict):
+        await svc.publish(report)
+    assert await svc.controller._cache.count() == 0
+    replacement = await svc.resolve(await request(svc, "next"))
+    assert replacement.binding_id != decision.binding_id and replacement.result is None
 
 
 @pytest.mark.asyncio

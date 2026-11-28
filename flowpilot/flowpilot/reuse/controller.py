@@ -8,6 +8,7 @@ import re
 import struct
 import time
 from collections import Counter, defaultdict, deque
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -94,12 +95,15 @@ class _Binding:
     followers: dict[str, _Follower] = field(default_factory=dict)
     status: str = "running"
     execution: ToolTelemetryEvent | None = None
+    execution_received_at: datetime | None = None
+    execution_finished: bool = False
     origin_id: str | None = None
     completed_at: datetime | None = None
     error_class: str | None = None
     progress_sequence: int = 0
     last_progress_at: datetime | None = None
     estimated_remaining_ms: float | None = None
+    progress_ready_at: datetime | None = None
 
 
 class WebReuseController:
@@ -113,6 +117,8 @@ class WebReuseController:
         verifier: QueryVerifier | None = None,
         frontier: LineTailFrontier | None = None,
         max_payload_bytes: int | None = None,
+        predictor_duration_for: Callable[[ToolTelemetryEvent], float | None]
+        | None = None,
     ) -> None:
         selectors = {
             (
@@ -141,6 +147,7 @@ class WebReuseController:
         self._recent_verifications: deque[dict[str, Any]] = deque(maxlen=128)
         self._embedding_status = "configured" if embedder else "disabled"
         self._frontier = frontier
+        self._predictor_duration_for = predictor_duration_for
         self._max_payload_bytes = max_payload_bytes
         self._maintenance_stats: dict[str, int] = {}
         self._lease_seconds = lease_seconds
@@ -534,6 +541,7 @@ class WebReuseController:
                 descriptor,
                 ReuseDecisionKind.SYNC_AND_EXECUTE_AS_LEADER,
                 binding_id=binding.binding_id,
+                leader_lease_seconds=self._lease_seconds,
             )
         follower = _Follower(request.identity, descriptor, defer_allowed)
         binding.followers[key] = follower
@@ -713,6 +721,7 @@ class WebReuseController:
                 descriptor,
                 ReuseDecisionKind.SYNC_AND_EXECUTE_AS_LEADER,
                 binding_id=binding.binding_id,
+                leader_lease_seconds=self._lease_seconds,
                 semantic_candidates=tuple(hints),
             )
 
@@ -1046,7 +1055,23 @@ class WebReuseController:
         )
 
     def _waiting(self, binding: _Binding, follower: _Follower) -> ToolReuseDecision:
-        return self._decision(
+        now = datetime.now(UTC)
+        ready_at = binding.progress_ready_at
+        if ready_at is None and (
+            self._predictor_duration_for is not None
+            and binding.execution is not None
+            and binding.execution_received_at is not None
+        ):
+            duration = self._predictor_duration_for(binding.execution)
+            if duration is not None:
+                ready_at = binding.execution_received_at + timedelta(
+                    milliseconds=duration
+                )
+        # Only validated publication makes a follower ready. A passed deadline
+        # or a finished-but-unpublished execution has unknown remaining time.
+        if binding.execution_finished or (ready_at is not None and ready_at <= now):
+            ready_at = None
+        decision = self._decision(
             follower.descriptor,
             ReuseDecisionKind.DEFER_WAIT_FOR_INFLIGHT
             if follower.defer_allowed
@@ -1055,13 +1080,22 @@ class WebReuseController:
             match_kind=follower.match_kind,
             similarity_score=follower.similarity_score,
             semantic_match_id=follower.semantic_match_id,
-            leader_estimated_remaining_ms=binding.estimated_remaining_ms,
+            leader_estimated_remaining_ms=(
+                (ready_at - now).total_seconds() * 1000
+                if ready_at is not None
+                else None
+            ),
             retry_after_ms=max(
                 0,
-                int(
-                    (binding.lease_deadline - datetime.now(UTC)).total_seconds() * 1000
-                ),
+                int((binding.lease_deadline - now).total_seconds() * 1000),
             ),
+        )
+        decision._leader_ready_at = ready_at
+        return decision
+
+    def _renew_lease(self, binding: _Binding) -> None:
+        binding.lease_deadline = datetime.now(UTC) + timedelta(
+            seconds=self._lease_seconds
         )
 
     async def record_execution(
@@ -1116,10 +1150,17 @@ class WebReuseController:
             if binding.status != "running":
                 raise ReuseConflict("binding is not running")
             result = await self._frontier.record_tool_event(event)
+            if result[1]:
+                return result
             if event.event_kind.value == "start":
                 binding.execution = event.model_copy(deep=True)
+                binding.execution_received_at = datetime.now(UTC)
                 binding.leader = identity
-            elif event.event_kind.value == "finish" and not result[1]:
+                self._renew_lease(binding)
+            elif event.event_kind.value == "finish":
+                # The SDK publishes after committing the observation to its history.
+                binding.execution_finished = True
+                self._renew_lease(binding)
                 if (
                     event.measured_latency_ms is not None
                     and event.measured_latency_ms > 0
@@ -1128,7 +1169,9 @@ class WebReuseController:
                         event.measured_latency_ms
                     )
             elif event.event_kind.value in {"fail", "cancel"}:
-                await self._fail_locked(binding, event.event_kind.value)
+                await self._fail_locked(
+                    binding, event.error_class or event.event_kind.value
+                )
             return result
 
     async def publish(
@@ -1514,9 +1557,16 @@ class WebReuseController:
                 raise ReuseConflict("conflicting progress")
             if report.sequence < binding.progress_sequence:
                 raise ReuseConflict("progress sequence regressed")
+            # Only new progress during execution renews the lease, using server time.
+            if binding.execution is not None and not binding.execution_finished:
+                self._renew_lease(binding)
             binding.progress_sequence = report.sequence
             binding.last_progress_at = report.observed_at
             binding.estimated_remaining_ms = report.estimated_remaining_ms
+            if report.estimated_remaining_ms is not None:
+                binding.progress_ready_at = datetime.now(UTC) + timedelta(
+                    milliseconds=report.estimated_remaining_ms
+                )
             return False
 
     async def fail(

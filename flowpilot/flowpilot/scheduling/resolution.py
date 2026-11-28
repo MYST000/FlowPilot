@@ -11,6 +11,8 @@ from flowpilot.protocol import (
     ToolResolutionRecord,
     ToolResolutionSource,
     ToolResolutionStatus,
+    ToolReuseDecision,
+    ToolTelemetryEvent,
 )
 from flowpilot.scheduling.duration import SyntheticToolDurationPrior
 
@@ -188,13 +190,53 @@ class ToolResolutionStore:
             if prior is not None:
                 if record.version < prior.version and not allow_stale:
                     raise ValueError("Tool resolution version regressed")
-                if record.version == prior.version and record != prior:
+                if (
+                    record.version == prior.version
+                    and record.model_dump() != prior.model_dump()
+                ):
                     raise ValueError("Tool resolution version conflicts")
                 if record.version <= prior.version:
                     return prior
             self._records[key] = record
             self._trim_resolutions_locked()
             return record
+
+    def record_for_call(self, identity: Any) -> ToolResolutionRecord | None:
+        # Records are replaced atomically on this event loop. The caller only
+        # reads the snapshot and never holds the reuse controller's lock across I/O.
+        record = self._records.get(
+            (
+                identity.job_id,
+                identity.line_id,
+                identity.tail_request_id,
+                identity.tool_call_id,
+            )
+        )
+        return (
+            record
+            if record is not None and record.llm_call_id == identity.llm_call_id
+            else None
+        )
+
+    def predictor_duration_for(self, execution: ToolTelemetryEvent) -> float | None:
+        record = self.record_for_call(execution)
+        if (
+            record is not None
+            and record.resolution
+            in {ToolResolutionKind.LOCAL_ONLY, ToolResolutionKind.LOCAL_LEADER}
+            and record.status == ToolResolutionStatus.RESOLVING
+            and record.duration_estimate_basis
+            in {"predictor_t1_q50", "predictor_t1_q90"}
+            and record._prediction_attempt
+            == (
+                execution.request_id,
+                execution.attempt,
+                execution.context_epoch,
+                execution.execution_attempt,
+            )
+        ):
+            return record.duration_estimate_ms
+        return None
 
     async def resolve_reuse(
         self,
@@ -209,7 +251,8 @@ class ToolResolutionStore:
         actual_result_bytes: int | None = None,
         confidence: float = 1.0,
         execution_started_at: datetime | None = None,
-    ) -> ToolResolutionRecord:
+        reuse_decision: ToolReuseDecision | None = None,
+    ) -> ToolResolutionRecord | None:
         key = (
             identity.job_id,
             identity.line_id,
@@ -219,9 +262,62 @@ class ToolResolutionStore:
         async with self._lock:
             self._ensure_sweeper_locked()
             prior = self._records.get(key)
+            if reuse_decision is not None:
+                poll = reuse_decision._polled_binding_id
+                if poll is not None and (
+                    prior is None
+                    or prior._reuse_binding_id != poll
+                    or prior.llm_call_id != identity.llm_call_id
+                ):
+                    return None
+            if (
+                reuse_decision is not None
+                and prior is not None
+                and prior.llm_call_id == identity.llm_call_id
+            ):
+                # Independent poll handlers may reach this lock out of order.
+                if (
+                    reuse_decision._reuse_observed_ns
+                    and reuse_decision._reuse_observed_ns < prior._reuse_observed_ns
+                ):
+                    return None
+                prior._reuse_observed_ns = max(
+                    prior._reuse_observed_ns, reuse_decision._reuse_observed_ns
+                )
+                if prior.status in {
+                    ToolResolutionStatus.READY,
+                    ToolResolutionStatus.FAILED,
+                    ToolResolutionStatus.CANCELLED,
+                } and (
+                    status == ToolResolutionStatus.WAITING
+                    or reuse_decision._polled_binding_id is not None
+                ):
+                    return None
+                if (
+                    prior._reuse_binding_id == reuse_decision.binding_id
+                    and prior.resolution == resolution
+                    and prior.status == status
+                    and (
+                        status == ToolResolutionStatus.READY
+                        or (
+                            status == ToolResolutionStatus.WAITING
+                            and prior.ready_at_estimate == ready_at_estimate
+                        )
+                    )
+                ):
+                    return None
             version = prior.version + 1 if prior else 1
             duration_estimate_ms = prior.duration_estimate_ms if prior else None
             duration_estimate_basis = prior.duration_estimate_basis if prior else None
+            local = {ToolResolutionKind.LOCAL_ONLY, ToolResolutionKind.LOCAL_LEADER}
+            # A failed follower can fall back to its own execution. Its former
+            # producer's deadline is not a prediction for this new local work.
+            if (
+                resolution in local
+                and prior is not None
+                and prior.resolution not in local
+            ):
+                duration_estimate_ms = duration_estimate_basis = None
             if resolution in {
                 ToolResolutionKind.HISTORICAL_HIT,
                 ToolResolutionKind.INFLIGHT_FOLLOWER,
@@ -252,10 +348,13 @@ class ToolResolutionStore:
             if (
                 status == ToolResolutionStatus.RESOLVING
                 and ready_at_estimate is None
-                and resolution
-                in {ToolResolutionKind.LOCAL_LEADER, ToolResolutionKind.LOCAL_ONLY}
+                and resolution in local
             ):
-                if prior is not None and prior.ready_at_estimate is not None:
+                if (
+                    prior is not None
+                    and prior.resolution in local
+                    and prior.ready_at_estimate is not None
+                ):
                     ready_at_estimate = prior.ready_at_estimate
                 else:
                     forecast = self._forecasts.get(
@@ -313,6 +412,20 @@ class ToolResolutionStore:
                 version=version,
                 updated_at=datetime.now(UTC),
             )
+            record._reuse_binding_id = (
+                reuse_decision.binding_id
+                if reuse_decision is not None
+                else getattr(identity, "binding_id", None)
+            )
+            record._reuse_observed_ns = max(
+                prior._reuse_observed_ns if prior else 0,
+                reuse_decision._reuse_observed_ns if reuse_decision else 0,
+            )
+            if prior is not None and duration_estimate_basis in {
+                "predictor_t1_q50",
+                "predictor_t1_q90",
+            }:
+                record._prediction_attempt = prior._prediction_attempt
             self._records[key] = record
             self._trim_resolutions_locked()
             return record
@@ -354,7 +467,7 @@ class ToolResolutionStore:
             ):
                 return False
             now = datetime.now(UTC)
-            self._records[key] = prior.model_copy(
+            updated = prior.model_copy(
                 update={
                     "duration_estimate_ms": duration_ms,
                     "duration_estimate_basis": "predictor_t1_" + quantile,
@@ -364,6 +477,14 @@ class ToolResolutionStore:
                     "updated_at": now,
                 }
             )
+            if getattr(identity, "execution_attempt", None) is not None:
+                updated._prediction_attempt = (
+                    identity.request_id,
+                    identity.attempt,
+                    identity.context_epoch,
+                    identity.execution_attempt,
+                )
+            self._records[key] = updated
             return True
 
     async def get_for_line(

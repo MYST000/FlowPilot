@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+import urllib.error
 from collections.abc import Callable, Sequence
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
@@ -952,6 +953,116 @@ def test_semantic_opt_in_uses_phase3_and_progress_is_best_effort() -> None:
     assert requests[1][0].endswith("/bindings/binding-1/progress")
     assert requests[1][1] is not None
     assert requests[1][1]["protocol_version"] == "flowpilot-reuse-v4"
+
+
+@pytest.mark.parametrize(
+    "outcome", ["success", "error_observation", "exception", "cancel"]
+)
+def test_active_exact_leader_renews_and_stops_at_terminal(outcome: str) -> None:
+    runtime = _reuse_runtime()
+    action = _reuse_action()
+    identity = runtime.tool_identity
+    assert identity is not None
+    decision = {
+        "decision": "sync_and_execute_as_leader",
+        "binding_id": "binding-1",
+        "leader_lease_seconds": 0.09,
+        **_reuse_credentials(),
+    }
+    if outcome == "success":
+        # Embedded gateway envelope carries the same lease as the standalone API.
+        runtime._gateway_decisions[action.tool_call_id] = {
+            **decision,
+            "identity": {
+                **runtime._reuse_identity(identity, action),
+                "action_id": None,
+            },
+        }
+    renewed = threading.Event()
+    calls = []
+    sequences = []
+    renewal_threads = []
+
+    def request_json(path, payload, *, method):
+        calls.append((path.rsplit("/", 1)[-1], payload))
+        if path.endswith("/resolve"):
+            return decision
+        if path.endswith("/progress"):
+            sequences.append(payload["sequence"])
+            if payload["sequence"] >= 5:
+                renewal_threads.append(threading.current_thread())
+                renewed.set()
+        return {}
+
+    event = ObservationEvent(
+        observation=ReusableSearchObservation(
+            items=[], content=[], is_error=outcome == "error_observation"
+        ),
+        action_id=action.id,
+        tool_name=action.tool_name,
+        tool_call_id=action.tool_call_id,
+    )
+    with (
+        patch.object(FlowPilotRuntime, "_request_json", side_effect=request_json),
+        patch.object(FlowPilotRuntime, "_post_tool_event") as tool_event,
+    ):
+        assert runtime.resolve_reuse(action, ReusableSearchObservation) is None
+        token = runtime.tool_start(action)
+        try:
+            assert renewed.wait(3)
+            if outcome == "cancel":
+                runtime.tool_cancel(action)
+            else:
+                runtime.tool_terminal(
+                    action,
+                    token=token,
+                    started=time.monotonic(),
+                    events=[event],
+                    error=TimeoutError() if outcome == "exception" else None,
+                )
+            runtime.observation_committed(event)
+            renewal_threads[0].join(timeout=1)
+            assert not renewal_threads[0].is_alive()
+        finally:
+            runtime.tool_cancel(action)
+    assert sequences == list(range(1, len(sequences) + 1))
+    if outcome == "success":
+        assert tool_event.call_args.args[0]["event_kind"] == "finish"
+        assert calls[-1][0] == "result"
+        assert calls[-1][1]["result"]["is_error"] is False
+    else:
+        expected = {
+            "error_observation": "ToolErrorObservation",
+            "exception": "TimeoutError",
+            "cancel": "CancelledError",
+        }
+        assert tool_event.call_args.args[0]["error_class"] == expected[outcome]
+        assert calls[-1][0] == "fail"
+        assert calls[-1][1]["error_class"] == expected[outcome]
+        assert all(endpoint != "result" for endpoint, _ in calls)
+
+
+def test_rejected_lease_does_not_start_periodic_renewals() -> None:
+    runtime = _reuse_runtime()
+    action = _reuse_action()
+    decision = {
+        "decision": "sync_and_execute_as_leader",
+        "binding_id": "expired",
+        "leader_lease_seconds": 30.0,
+        **_reuse_credentials(),
+    }
+    conflict = urllib.error.HTTPError("", 409, "expired", {}, None)
+    with (
+        patch.object(
+            FlowPilotRuntime, "_request_json", side_effect=[decision, conflict, {}]
+        ),
+        patch.object(FlowPilotRuntime, "_post_tool_event"),
+        patch.object(threading.Thread, "start") as start_thread,
+    ):
+        assert runtime.resolve_reuse(action, ReusableSearchObservation) is None
+        assert runtime.tool_start(action) is not None
+        runtime.tool_cancel(action)
+    start_thread.assert_not_called()
 
 
 def test_follower_cancellation_releases_waiting_binding() -> None:

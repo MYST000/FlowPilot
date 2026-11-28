@@ -6,7 +6,7 @@ import hmac
 import json
 import logging
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
@@ -47,6 +47,7 @@ from flowpilot.protocol import (
     LineFinish,
     LineRegistration,
     ReuseDecisionKind,
+    ReuseType,
     SemanticReusePolicyUpdate,
     ToolResolutionKind,
     ToolResolutionRecord,
@@ -122,6 +123,13 @@ def create_app(
         and any(entry.semantic_reuse_enabled for entry in resolved.web_tool_registry)
         else None
     )
+    resolution_store = ToolResolutionStore(
+        duration_prior=(
+            SyntheticToolDurationPrior(resolved.synthetic_tool_duration_seed)
+            if resolved.synthetic_tool_duration_enabled
+            else None
+        )
+    )
     reuse = (
         ReuseService(
             WebReuseController(
@@ -132,6 +140,7 @@ def create_app(
                 verifier=semantic_verifier or native_verifier,
                 frontier=frontier,
                 max_payload_bytes=resolved.reuse_max_payload_bytes,
+                predictor_duration_for=resolution_store.predictor_duration_for,
             ),
             frontier,
             deployment_id=resolved.reuse_deployment_id,
@@ -147,13 +156,6 @@ def create_app(
         )
         if resolved.dcs_enabled
         else None
-    )
-    resolution_store = ToolResolutionStore(
-        duration_prior=(
-            SyntheticToolDurationPrior(resolved.synthetic_tool_duration_seed)
-            if resolved.synthetic_tool_duration_enabled
-            else None
-        )
     )
     projection_calculator = ProjectionCalculator(frontier, resolution_store)
     tool_analysis = DeterministicToolAnalysisAdapter()
@@ -260,6 +262,11 @@ def create_app(
         kind = kind_by_decision.get(decision.decision)
         if kind is None:
             return
+        if (
+            decision.provenance is not None
+            and decision.provenance.reuse_type == ReuseType.INFLIGHT
+        ):
+            kind = ToolResolutionKind.INFLIGHT_FOLLOWER
         status = (
             ToolResolutionStatus.READY
             if decision.result is not None
@@ -277,10 +284,8 @@ def create_app(
         ready_at = None
         if decision.result is not None:
             ready_at = datetime.now(UTC)
-        elif decision.leader_estimated_remaining_ms is not None:
-            ready_at = datetime.now(UTC) + timedelta(
-                milliseconds=decision.leader_estimated_remaining_ms
-            )
+        elif kind == ToolResolutionKind.INFLIGHT_FOLLOWER:
+            ready_at = decision._leader_ready_at
         duration_record = await resolution_store.resolve_reuse(
             identity=identity,
             tool_family=tool_name,
@@ -289,10 +294,28 @@ def create_app(
             source=source,
             ready_at_estimate=ready_at,
             confidence=1.0 if decision.result is not None else 0.5,
+            reuse_decision=decision,
         )
+        if duration_record is None:
+            return
         await _notify_duration_resolution(duration_record)
         if app.state.scheduling.retention is not None:
             app.state.scheduling.retention.tool_resolved(identity)
+        if kind == ToolResolutionKind.INFLIGHT_FOLLOWER:
+            await recorder.emit(
+                "tool_inflight_wait_estimate",
+                identity=identity.model_dump(mode="json"),
+                fields={
+                    "binding_id": decision.binding_id,
+                    "status": duration_record.status.value,
+                    "duration_estimate_basis": duration_record.duration_estimate_basis,
+                    "leader_estimated_remaining_ms": (
+                        0.0
+                        if decision.result is not None
+                        else decision.leader_estimated_remaining_ms
+                    ),
+                },
+            )
         if decision.result is not None:
             tool_analysis.observe_resolution(
                 tool_name,
@@ -905,6 +928,7 @@ def create_app(
             )
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        assert duration_record is not None  # telemetry always records an observed event
         await _notify_duration_resolution(duration_record)
         analysis = None
         if request.app.state.scheduling.retention is not None:
@@ -1102,6 +1126,9 @@ def create_app(
             decision = await _require_reuse(request).poll(binding_id, identity)
         except ReuseConflict as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        prior = resolution_store.record_for_call(identity)
+        if prior is not None:
+            await _record_reuse_resolution(identity, prior.tool_family, decision)
         return decision.model_dump(mode="json", exclude_none=True)
 
     @app.post("/flowpilot/v1/reuse/bindings/{binding_id}/fail", status_code=202)

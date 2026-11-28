@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from time import monotonic_ns
 from typing import Any
 
 from flowpilot.frontier.store import FrontierConflict, LineTailFrontier
@@ -57,16 +58,21 @@ class ReuseService:
             raise ReuseConflict(str(exc)) from exc
 
     async def resolve(self, request: ToolReuseResolveRequest, **kwargs: Any) -> Any:
-        return await self.controller.resolve(
+        decision = await self.controller.resolve(
             request, trusted_context=await self.context(request.identity), **kwargs
         )
+        decision._reuse_observed_ns = monotonic_ns()
+        return decision
 
     async def poll(
         self, binding_id: str, identity: ToolReuseIdentity, **kwargs: Any
     ) -> Any:
-        return await self.controller.poll(
+        decision = await self.controller.poll(
             binding_id, identity, trusted_context=await self.context(identity), **kwargs
         )
+        decision._reuse_observed_ns = monotonic_ns()
+        decision._polled_binding_id = binding_id
+        return decision
 
     async def validate_delivery(
         self, request: ToolReuseResolveRequest, decision: ToolReuseDecision
@@ -78,12 +84,15 @@ class ReuseService:
     async def poll_deferred(
         self, binding_id: str, request: ToolReuseResolveRequest, **kwargs: Any
     ) -> Any:
-        return await self.controller.poll_deferred(
+        decision = await self.controller.poll_deferred(
             binding_id,
             request,
             trusted_context=await self.context(request.identity),
             **kwargs,
         )
+        decision._reuse_observed_ns = monotonic_ns()
+        decision._polled_binding_id = binding_id
+        return decision
 
     async def publish(self, report: LeaderResultPublish) -> Any:
         # Committed retries must remain legal after the tail advances.

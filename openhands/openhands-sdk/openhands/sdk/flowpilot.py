@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import math
 import threading
 import time
 import urllib.error
@@ -240,8 +241,8 @@ class FlowPilotRuntime:
     _transport_attempts: int = 0
     _tool_identity: FlowPilotRequestIdentity | None = None
     _attempts: dict[str, int] = field(default_factory=dict)
-    _active_tools: dict[str, tuple[FlowPilotRequestIdentity, int, float]] = field(
-        default_factory=dict
+    _active_tools: dict[str, tuple[FlowPilotRequestIdentity, int, threading.Event]] = (
+        field(default_factory=dict)
     )
     _leader_bindings: dict[str, tuple[FlowPilotRequestIdentity, str]] = field(
         default_factory=dict
@@ -1650,34 +1651,64 @@ class FlowPilotRuntime:
                 "event_kind": "start",
             }
         )
+        stopped = threading.Event()
         with self._lock:
-            self._active_tools[action.id] = (identity, attempt, time.monotonic())
-        self._report_leader_progress(action, identity)
+            self._active_tools[action.id] = (identity, attempt, stopped)
+        if credentials is not None:
+            self._start_leader_progress(action, identity, credentials, stopped)
         return identity, attempt
 
-    def _report_leader_progress(
-        self, action: ActionEvent, identity: FlowPilotRequestIdentity
+    def _start_leader_progress(
+        self,
+        action: ActionEvent,
+        identity: FlowPilotRequestIdentity,
+        credentials: dict[str, Any],
+        stopped: threading.Event,
     ) -> None:
-        if not self.config.semantic_reuse_enabled:
+        lease = credentials.get("leader_lease_seconds")
+        renewable = type(lease) in (int, float) and math.isfinite(lease) and lease > 0
+        if not renewable and not self.config.semantic_reuse_enabled:
             return
-        with self._lock:
-            leader = self._leader_bindings.get(action.id)
-        if leader is None or leader[0] != identity:
-            return
-        try:
-            self._request_json(
-                f"/flowpilot/v1/reuse/bindings/{leader[1]}/progress",
-                {
-                    "protocol_version": self.config.reuse_protocol_version,
-                    "binding_id": leader[1],
-                    "identity": self._reuse_identity(identity, action),
-                    "sequence": 1,
-                    "observed_at": datetime.now(UTC).isoformat(),
-                },
-                method="POST",
-            )
-        except Exception:
-            logger.warning("FlowPilot leader progress report failed", exc_info=True)
+        binding_id = credentials["binding_id"]
+        path = f"/flowpilot/v1/reuse/bindings/{binding_id}/progress"
+        common = {
+            "protocol_version": self.config.reuse_protocol_version,
+            "binding_id": binding_id,
+            "identity": self._reuse_identity(identity, action),
+        }
+
+        def send(sequence: int) -> None:
+            try:
+                self._request_json(
+                    path,
+                    {
+                        **common,
+                        "sequence": sequence,
+                        "observed_at": datetime.now(UTC).isoformat(),
+                    },
+                    method="POST",
+                )
+            except urllib.error.HTTPError as exc:
+                if exc.code in (401, 403, 404, 409, 410):
+                    stopped.set()
+                logger.warning("FlowPilot leader progress rejected: HTTP %s", exc.code)
+            except Exception:
+                logger.warning("FlowPilot leader progress report failed", exc_info=True)
+
+        send(1)
+        if renewable and not stopped.is_set():
+            # Older servers only use the initial progress report for semantic reuse.
+            # Renew active executions from a separate thread while the tool blocks.
+            def renew() -> None:
+                sequence = 1
+                interval = max(0.01, min(lease / 3, threading.TIMEOUT_MAX))
+                while not stopped.wait(interval):
+                    sequence += 1
+                    send(sequence)
+
+            threading.Thread(
+                target=renew, name="flowpilot-reuse-lease", daemon=True
+            ).start()
 
     def resolve_reuse(
         self,
@@ -1877,9 +1908,11 @@ class FlowPilotRuntime:
             return
         identity, attempt = token
         with self._lock:
-            active = self._active_tools.pop(action.id, None)
-        if active is None or active[:2] != (identity, attempt):
-            return
+            active = self._active_tools.get(action.id)
+            if active is None or active[:2] != (identity, attempt):
+                return
+            self._active_tools.pop(action.id)
+            active[2].set()
         common = self._tool_common(identity, action, attempt)
         latency = round((time.monotonic() - started) * 1000, 3)
         terminal: dict[str, Any]
@@ -1887,6 +1920,13 @@ class FlowPilotRuntime:
             terminal = {"event_kind": "cancel", "error_class": "CancelledError"}
         elif error is not None:
             terminal = {"event_kind": "fail", "error_class": type(error).__name__}
+        elif (
+            events
+            and isinstance(events[0], ObservationEvent)
+            and events[0].observation.is_error
+        ):
+            # Some executors deliver errors to the model as an ordinary Observation.
+            terminal = {"event_kind": "fail", "error_class": "ToolErrorObservation"}
         else:
             terminal = {
                 "event_kind": "finish",
@@ -1911,7 +1951,11 @@ class FlowPilotRuntime:
                 }
             )
             common["reuse_receipt_version"] = "flowpilot-execution-v1"
-            if events and isinstance(events[0], ObservationEvent):
+            if (
+                terminal["event_kind"] == "finish"
+                and events
+                and isinstance(events[0], ObservationEvent)
+            ):
                 try:
                     result = events[0].observation.model_dump(mode="json")
                     credentials["result"] = result
@@ -1933,13 +1977,14 @@ class FlowPilotRuntime:
             action,
             identity=identity,
             events=events,
-            error=error,
-            cancelled=cancelled,
+            error_class=terminal.get("error_class"),
         )
 
     def tool_cancel(self, action: ActionEvent) -> None:
         with self._lock:
             active = self._active_tools.pop(action.id, None)
+            if active is not None:
+                active[2].set()
             cancellation = self._reuse_cancellations.get(action.id)
             waiting = self._waiting_reuses.pop(action.id, None)
         if cancellation is not None:
@@ -1948,7 +1993,7 @@ class FlowPilotRuntime:
             self._cancel_follower(*waiting)
         if active is None:
             return
-        identity, attempt, _started = active
+        identity, attempt, _stopped = active
         common = self._tool_common(identity, action, attempt)
         with self._lock:
             credentials = self._leader_credentials.get(action.id)
@@ -1981,8 +2026,7 @@ class FlowPilotRuntime:
             action,
             identity=identity,
             events=None,
-            error=RuntimeError("CancelledError"),
-            cancelled=True,
+            error_class="CancelledError",
         )
 
     def _tool_common(
@@ -2056,8 +2100,7 @@ class FlowPilotRuntime:
         *,
         identity: FlowPilotRequestIdentity,
         events: list[Event] | None,
-        error: BaseException | None,
-        cancelled: bool,
+        error_class: str | None,
     ) -> None:
         with self._lock:
             active = self._leader_bindings.pop(action.id, None)
@@ -2066,7 +2109,7 @@ class FlowPilotRuntime:
         binding_id = active[1]
         reuse_identity = self._reuse_identity(identity, action)
         try:
-            if error is not None or cancelled or not events:
+            if error_class is not None or not events:
                 with self._lock:
                     self._leader_credentials.pop(action.id, None)
                 self._request_json(
@@ -2075,9 +2118,7 @@ class FlowPilotRuntime:
                         "protocol_version": self.config.reuse_protocol_version,
                         "binding_id": binding_id,
                         "identity": reuse_identity,
-                        "error_class": (
-                            "CancelledError" if cancelled else type(error).__name__
-                        ),
+                        "error_class": error_class or "MissingObservation",
                     },
                     method="POST",
                 )

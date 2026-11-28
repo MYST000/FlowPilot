@@ -6,7 +6,14 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Literal, overload
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    field_validator,
+    model_validator,
+)
 
 PROTOCOL_VERSION = "flowpilot-phase0-v2"
 TRACE_SCHEMA_VERSION = "flowpilot-trace-v2"
@@ -390,6 +397,10 @@ class ToolResolutionSource(StrEnum):
 class ToolResolutionRecord(StrictModel):
     """Authoritative Tool readiness fact kept outside the line tail."""
 
+    # Local correlation for predictor feedback and authorized binding polls.
+    _prediction_attempt: tuple[str, int, int, int] | None = PrivateAttr(default=None)
+    _reuse_binding_id: str | None = PrivateAttr(default=None)
+    _reuse_observed_ns: int = PrivateAttr(default=0)
     schema_version: Literal["flowpilot-phase4-scheduling-v2"] = PHASE4_PROTOCOL_VERSION
     job_id: str = Field(min_length=1, max_length=128, pattern=ID_PATTERN)
     line_id: str = Field(min_length=1, max_length=128, pattern=ID_PATTERN)
@@ -680,12 +691,18 @@ class ResultProvenance(StrictModel):
 
 
 class ToolReuseDecision(StrictModel):
+    # Exact server-side deadline for projecting this decision without extending
+    # it on every poll. Other processes receive the relative duration below.
+    _leader_ready_at: datetime | None = PrivateAttr(default=None)
+    _reuse_observed_ns: int = PrivateAttr(default=0)
+    _polled_binding_id: str | None = PrivateAttr(default=None)
     input_schema_digest: str | None = Field(default=None, pattern=HEX_DIGEST_PATTERN)
     protocol_version: ReuseProtocolVersion = REUSE_PROTOCOL_VERSION
     decision: ReuseDecisionKind
     binding_id: str | None = Field(default=None, pattern=ID_PATTERN)
     descriptor_digest: str | None = Field(default=None, pattern=HEX_DIGEST_PATTERN)
     retry_after_ms: int | None = Field(default=None, ge=0)
+    leader_lease_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     result: dict[str, Any] | None = None
     provenance: ResultProvenance | None = None
     match_kind: ReuseMatchKind | None = None
